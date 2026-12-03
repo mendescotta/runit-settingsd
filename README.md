@@ -84,4 +84,4 @@ dbus-run-session -- target/debug/runit-settingsd --bus session --root DIR --no-a
 
 ## License
 
-GPL-3.0-or-later.
+LGPL-2.1-or-later.

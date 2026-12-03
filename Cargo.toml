@@ -3,7 +3,7 @@ name = "runit-settingsd"
 version = "0.3.0"
 edition = "2021"
 description = "hostname1, timedate1 and locale1 D-Bus services for runit-based Linux (Void)"
-license = "GPL-3.0-or-later"
+license = "LGPL-2.1-or-later"
 repository = "https://github.com/mendescotta/runit-settingsd"
 
 [dependencies]
