@@ -1,172 +1,95 @@
-use std::fs;
-use std::io::{self, Write};
-use std::os::unix::fs::PermissionsExt;
+// SPDX-License-Identifier: LGPL-2.1-or-later
+use crate::error::Error;
+use settings_core::assignments;
+use std::fs::{self, File, Permissions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
-pub fn path(root: &Path, p: &str) -> PathBuf {
-    root.join(p.trim_start_matches('/'))
-}
+const MAX_BYTES: u64 = 1024 * 1024;
+const DEFAULT_MODE: u32 = 0o644;
 
-pub fn atomic_write(path: &Path, data: &str) -> io::Result<()> {
-    let dir = path.parent().unwrap_or(Path::new("."));
-    fs::create_dir_all(dir)?;
-    let mode = fs::metadata(path)
-        .map(|m| m.permissions().mode() & 0o7777)
-        .unwrap_or(0o644);
-    let tmp = dir.join(format!(
-        ".{}.settingsd.{}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp"),
-        std::process::id()
-    ));
-    let mut f = fs::File::create(&tmp)?;
-    f.write_all(data.as_bytes())?;
-    f.sync_all()?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
-    fs::rename(&tmp, path)
-}
-
-pub fn read(path: &Path) -> String {
-    fs::read_to_string(path).unwrap_or_default()
-}
-
-fn unquote(v: &str) -> String {
-    let v = v.trim();
-    let b = v.as_bytes();
-    if b.len() >= 2 && (b[0] == b'"' || b[0] == b'\'') && b[b.len() - 1] == b[0] {
-        v[1..v.len() - 1]
-            .replace("\\\"", "\"")
-            .replace("\\\\", "\\")
-    } else {
-        v.to_string()
-    }
-}
-
-fn quote(v: &str) -> String {
-    if v.chars()
-        .all(|c| c.is_ascii_alphanumeric() || "._-/:@+,".contains(c))
-    {
-        v.to_string()
-    } else {
-        format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\""))
-    }
-}
-
-fn assignment(line: &str) -> Option<(&str, &str, &str)> {
-    let l = line.trim();
-    if l.starts_with('#') {
-        return None;
-    }
-    let (prefix, rest) = match l.strip_prefix("export ") {
-        Some(r) => ("export ", r.trim_start()),
-        None => ("", l),
+/// The text of a file, or "" if it does not exist.
+pub fn read(path: &Path) -> Result<String, Error> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(error) => return Err(at(path, error)),
     };
-    let (k, v) = rest.split_once('=')?;
-    Some((prefix, k.trim(), v))
-}
-
-fn quotes_balanced(v: &str) -> bool {
-    let v = v.trim();
-    match v.chars().next() {
-        Some(q @ ('"' | '\'')) => {
-            v.len() >= 2 && v.ends_with(q) && !v[..v.len() - 1].ends_with('\\')
-        }
-        _ => true,
+    let mut text = String::new();
+    file.take(MAX_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|error| at(path, error))?;
+    if u64::try_from(text.len()).is_ok_and(|len| len <= MAX_BYTES) {
+        Ok(text)
+    } else {
+        Err(at(path, io::ErrorKind::FileTooLarge.into()))
     }
 }
 
-pub fn env_get(path: &Path, key: &str) -> Option<String> {
-    let mut found = None;
-    for line in read(path).lines() {
-        if let Some((_, k, v)) = assignment(line) {
-            if k == key {
-                found = Some(unquote(v));
-            }
-        }
+/// Replaces a file in one step, keeping its mode and creating its folder.
+pub fn write(path: &Path, text: &str) -> Result<(), Error> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|error| at(dir, error))?;
     }
-    found
+    replace(path, |temporary| {
+        let mode = fs::metadata(path).map_or(DEFAULT_MODE, |m| m.permissions().mode() & 0o7777);
+        let mut file = File::create_new(temporary)?;
+        file.write_all(text.as_bytes())?;
+        file.set_permissions(Permissions::from_mode(mode))?;
+        file.sync_all()
+    })
 }
 
-/// Set (Some) or remove (None) KEY in a shell-style KEY=VALUE file.
-/// Only uncommented assignments are replaced; a missing key is appended.
-/// Returns Ok(true) if the file content changed.
-pub fn env_set(path: &Path, key: &str, value: Option<&str>) -> io::Result<bool> {
-    let old = read(path);
-    let mut out = Vec::new();
-    let mut done = false;
-    for line in old.lines() {
-        let hit = assignment(line).filter(|(_, k, _)| *k == key);
-        if let Some((prefix, _, raw)) = hit {
-            if !quotes_balanced(raw) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "refusing to modify {}: {key} is not a simple assignment",
-                        path.display()
-                    ),
-                ));
-            }
-            if let (Some(v), false) = (value, done) {
-                out.push(format!("{prefix}{key}={}", quote(v)));
-                done = true;
-            }
-        } else {
-            out.push(line.to_string());
-        }
+/// Points a link somewhere else in one step.
+pub fn write_link(path: &Path, target: &Path) -> Result<(), Error> {
+    replace(path, |temporary| symlink(target, temporary))
+}
+
+/// Removes a file that may not exist.
+pub fn remove(path: &Path) -> Result<(), Error> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(at(path, error)),
+        _ => Ok(()),
     }
-    if let (Some(v), false) = (value, done) {
-        out.push(format!("{}={}", key, quote(v)));
-    }
-    let mut new = out.join("\n");
-    if !new.is_empty() {
-        new.push('\n');
+}
+
+/// Sets or, with `None`, removes one assignment in a KEY=VALUE file.
+pub fn assign(path: &Path, key: &str, value: Option<&str>) -> Result<(), Error> {
+    assign_all(path, &[(key, value)])
+}
+
+pub fn assign_all(path: &Path, changes: &[(&str, Option<&str>)]) -> Result<(), Error> {
+    let old = read(path)?;
+    let mut new = old.clone();
+    for (key, value) in changes {
+        new = assignments::set(&new, key, *value)?;
     }
     if new == old {
-        return Ok(false);
+        Ok(())
+    } else {
+        write(path, &new)
     }
-    if new.is_empty() && !path.exists() {
-        return Ok(false);
-    }
-    atomic_write(path, &new)?;
-    Ok(true)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn env_roundtrip() {
-        let d = tempfile::tempdir().unwrap();
-        let p = d.path().join("rc.conf");
-        fs::write(&p, "#KEYMAP=\"us\"\nKEYMAP=no\nFOO=bar\n").unwrap();
-        assert_eq!(env_get(&p, "KEYMAP").as_deref(), Some("no"));
-        assert!(env_set(&p, "KEYMAP", Some("de-latin1")).unwrap());
-        assert_eq!(read(&p), "#KEYMAP=\"us\"\nKEYMAP=de-latin1\nFOO=bar\n");
-        assert!(!env_set(&p, "KEYMAP", Some("de-latin1")).unwrap());
-        env_set(&p, "PRETTY", Some("My Laptop \"x\"")).unwrap();
-        assert_eq!(env_get(&p, "PRETTY").as_deref(), Some("My Laptop \"x\""));
-        env_set(&p, "KEYMAP", None).unwrap();
-        assert_eq!(env_get(&p, "KEYMAP"), None);
+fn replace(path: &Path, create: impl Fn(&Path) -> io::Result<()>) -> Result<(), Error> {
+    let temporary = temporary_name(path);
+    // A leftover of a run that was killed would make every later write fail.
+    remove(&temporary)?;
+    let result = create(&temporary).and_then(|()| fs::rename(&temporary, path));
+    if let Err(error) = result {
+        remove(&temporary)?;
+        return Err(at(path, error));
     }
+    Ok(())
+}
 
-    #[test]
-    fn env_handles_export_and_refuses_multiline() {
-        let d = tempfile::tempdir().unwrap();
-        let p = d.path().join("rc.conf");
-        fs::write(&p, "export KEYMAP=us\n").unwrap();
-        assert_eq!(env_get(&p, "KEYMAP").as_deref(), Some("us"));
-        env_set(&p, "KEYMAP", Some("de")).unwrap();
-        assert_eq!(read(&p), "export KEYMAP=de\n");
-        fs::write(&p, "KEYMAP=\"a\nb\"\n").unwrap();
-        assert!(env_set(&p, "KEYMAP", Some("de")).is_err());
-        assert_eq!(read(&p), "KEYMAP=\"a\nb\"\n");
-    }
+fn temporary_name(path: &Path) -> PathBuf {
+    let name = path.file_name().unwrap_or_default().display();
+    path.with_file_name(format!(".{name}.settingsd.{}", std::process::id()))
+}
 
-    #[test]
-    fn env_set_creates_file() {
-        let d = tempfile::tempdir().unwrap();
-        let p = d.path().join("sub/machine-info");
-        env_set(&p, "CHASSIS", Some("laptop")).unwrap();
-        assert_eq!(read(&p), "CHASSIS=laptop\n");
-    }
+fn at(path: &Path, source: io::Error) -> Error {
+    let path = path.to_path_buf();
+    Error::File { path, source }
 }

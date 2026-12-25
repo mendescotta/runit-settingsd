@@ -1,75 +1,59 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+use crate::context::Context;
 use std::collections::HashMap;
 use zbus::message::Header;
 use zbus::zvariant::Value;
-use zbus::{fdo, Connection};
+use zbus::{Connection, fdo};
 
-pub struct Ctx {
-    pub root: std::path::PathBuf,
-    pub no_auth: bool,
-    pub read_only: bool,
-    pub test_mode: bool,
-    pub last_activity: std::sync::atomic::AtomicU64,
-}
+const ALLOW_INTERACTION: u32 = 1;
 
-impl Ctx {
-    pub fn touch(&self) {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        self.last_activity
-            .store(now, std::sync::atomic::Ordering::Relaxed);
-    }
-}
+type Details = HashMap<String, String>;
 
-pub fn io_err(e: std::io::Error) -> fdo::Error {
-    fdo::Error::Failed(e.to_string())
-}
-
-pub async fn check(
-    ctx: &Ctx,
-    conn: &Connection,
-    hdr: &Header<'_>,
+/// Asks polkit whether the caller may perform `action`.
+pub(crate) async fn check(
+    context: &Context,
+    connection: &Connection,
+    header: &Header<'_>,
     action: &str,
     interactive: bool,
 ) -> fdo::Result<()> {
-    ctx.touch();
-    if ctx.read_only {
-        return Err(fdo::Error::NotSupported(
-            "runit-settingsd is running in read-only mode".into(),
-        ));
+    context.touch();
+    if context.options.read_only {
+        let text = "runit-settingsd is running in read-only mode";
+        return Err(fdo::Error::NotSupported(text.into()));
     }
-    if ctx.no_auth {
+    if context.options.no_auth {
         return Ok(());
     }
-    let sender = hdr
-        .sender()
-        .ok_or_else(|| fdo::Error::AccessDenied("no sender".into()))?
-        .to_string();
-    let mut subject_details: HashMap<&str, Value<'_>> = HashMap::new();
-    subject_details.insert("name", Value::from(sender));
-    let subject = ("system-bus-name", subject_details);
-    let details: HashMap<&str, &str> = HashMap::new();
-    let flags: u32 = if interactive { 1 } else { 0 };
-    let reply = conn
+    let Some(sender) = header.sender() else {
+        return Err(fdo::Error::AccessDenied("no sender".into()));
+    };
+    let subject = HashMap::from([("name", Value::from(sender.as_str()))]);
+    let flags = if interactive { ALLOW_INTERACTION } else { 0 };
+    let reply = connection
         .call_method(
             Some("org.freedesktop.PolicyKit1"),
             "/org/freedesktop/PolicyKit1/Authority",
             Some("org.freedesktop.PolicyKit1.Authority"),
             "CheckAuthorization",
-            &(subject, action, details, flags, ""),
+            &(
+                ("system-bus-name", subject),
+                action,
+                Details::new(),
+                flags,
+                "",
+            ),
         )
         .await
-        .map_err(|e| fdo::Error::AuthFailed(format!("polkit: {e}")))?;
-    let (authorized, _challenge, _d): (bool, bool, HashMap<String, String>) = reply
+        .map_err(|error| fdo::Error::AuthFailed(format!("polkit: {error}")))?;
+    let (is_authorized, _, _): (bool, bool, Details) = reply
         .body()
         .deserialize()
-        .map_err(|e| fdo::Error::AuthFailed(format!("polkit reply: {e}")))?;
-    if authorized {
+        .map_err(|error| fdo::Error::AuthFailed(format!("polkit reply: {error}")))?;
+    if is_authorized {
         Ok(())
     } else {
-        Err(fdo::Error::AccessDenied(format!(
-            "Not authorized to perform {action}"
-        )))
+        let text = format!("Not authorized to perform {action}");
+        Err(fdo::Error::AccessDenied(text))
     }
 }
