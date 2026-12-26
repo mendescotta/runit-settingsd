@@ -71,12 +71,15 @@ fn parse(line: &str) -> Option<Assignment<'_>> {
 
 /// False for a quoted value that continues on the next line.
 fn is_complete(value: &str) -> bool {
-    match value.chars().next() {
-        Some(q @ ('"' | '\'')) => value[1..]
-            .strip_suffix(q)
-            .is_some_and(|inner| !inner.ends_with('\\')),
-        _ => true,
+    if let Some(rest) = value.strip_prefix('\'') {
+        return rest.ends_with('\'');
     }
+    let Some(rest) = value.strip_prefix('"') else {
+        return true;
+    };
+    // An odd number of backslashes escapes the last quote.
+    rest.strip_suffix('"')
+        .is_some_and(|inner| (inner.len() - inner.trim_end_matches('\\').len()) % 2 == 0)
 }
 
 fn unquote(value: &str) -> String {
