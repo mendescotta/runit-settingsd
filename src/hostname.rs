@@ -1,151 +1,109 @@
-use crate::auth::{check, io_err, Ctx};
+// SPDX-License-Identifier: LGPL-2.1-or-later
+use crate::auth;
+use crate::context::{self, Context};
+use crate::error::Error;
 use crate::files;
+use settings_core::hostname;
+use std::fs;
+use std::path::Path;
 use std::sync::Arc;
 use zbus::message::Header;
 use zbus::object_server::SignalEmitter;
-use zbus::{fdo, interface, Connection};
+use zbus::{Connection, fdo, interface};
 
-pub struct Hostname(pub Arc<Ctx>);
+const HOSTNAME: &str = "/etc/hostname";
+const MACHINE_INFO: &str = "/etc/machine-info";
+const KERNEL: &str = "/proc/sys/kernel";
 
-impl Hostname {
-    fn static_name(&self) -> String {
-        files::read(&files::path(&self.0.root, "/etc/hostname"))
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty() && !l.starts_with('#'))
-            .unwrap_or("")
-            .to_string()
-    }
-    fn info(&self, key: &str) -> String {
-        files::env_get(&files::path(&self.0.root, "/etc/machine-info"), key).unwrap_or_default()
-    }
-    fn set_info(&self, key: &str, v: &str) -> fdo::Result<()> {
-        let v = if v.is_empty() { None } else { Some(v) };
-        files::env_set(&files::path(&self.0.root, "/etc/machine-info"), key, v)
-            .map_err(io_err)
-            .map(|_| ())
-    }
-    fn dmi(&self, f: &str) -> String {
-        files::read(&files::path(
-            &self.0.root,
-            &format!("/sys/class/dmi/id/{f}"),
-        ))
-        .trim()
-        .to_string()
-    }
-    fn os_release(&self, key: &str) -> String {
-        let r = files::path(&self.0.root, "/etc/os-release");
-        let r = if r.exists() {
-            r
-        } else {
-            files::path(&self.0.root, "/usr/lib/os-release")
-        };
-        files::env_get(&r, key).unwrap_or_default()
-    }
-    fn uname(&self, f: fn(&libc::utsname) -> &[libc::c_char]) -> String {
-        let mut u: libc::utsname = unsafe { std::mem::zeroed() };
-        unsafe { libc::uname(&mut u) };
-        let s = f(&u);
-        let bytes: Vec<u8> = s
-            .iter()
-            .take_while(|&&c| c != 0)
-            .map(|&c| c as u8)
-            .collect();
-        String::from_utf8_lossy(&bytes).into_owned()
-    }
-    fn live_hostname(&self) -> String {
-        self.uname(|u| &u.nodename)
-    }
-}
+const SET_HOSTNAME: &str = "org.freedesktop.hostname1.set-hostname";
+const SET_STATIC_HOSTNAME: &str = "org.freedesktop.hostname1.set-static-hostname";
+const SET_MACHINE_INFO: &str = "org.freedesktop.hostname1.set-machine-info";
 
-pub fn valid_hostname(h: &str) -> bool {
-    !h.is_empty()
-        && h.len() <= 64
-        && !h.starts_with(['.', '-'])
-        && !h.ends_with(['.', '-'])
-        && h.chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
-}
+pub(crate) struct Hostname(pub(crate) Arc<Context>);
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the interface sets the signatures"
+)]
 #[interface(name = "org.freedesktop.hostname1")]
 impl Hostname {
     #[zbus(property)]
     fn hostname(&self) -> String {
         self.0.touch();
-        let live = self.live_hostname();
-        if self.0.test_mode || live.is_empty() {
-            self.static_name()
+        let running = kernel("hostname");
+        if self.0.is_live() && !running.is_empty() {
+            running
         } else {
-            live
+            self.static_name()
         }
     }
+
     #[zbus(property)]
     fn static_hostname(&self) -> String {
         self.0.touch();
         self.static_name()
     }
+
     #[zbus(property)]
     fn pretty_hostname(&self) -> String {
-        self.info("PRETTY_HOSTNAME")
+        self.0.value(MACHINE_INFO, "PRETTY_HOSTNAME")
     }
+
     #[zbus(property)]
     fn icon_name(&self) -> String {
-        let n = self.info("ICON_NAME");
-        if n.is_empty() {
-            match self.chassis().as_str() {
-                "" => "computer".into(),
-                c => format!("computer-{c}"),
-            }
+        let name = self.0.value(MACHINE_INFO, "ICON_NAME");
+        if name.is_empty() {
+            hostname::icon_for(&self.chassis())
         } else {
-            n
+            name
         }
     }
+
     #[zbus(property)]
     fn chassis(&self) -> String {
-        let c = self.info("CHASSIS");
-        if !c.is_empty() {
-            return c;
-        }
-        match self.dmi("chassis_type").as_str() {
-            "8" | "9" | "10" | "14" => "laptop".into(),
-            "3" | "4" | "5" | "6" | "7" | "13" | "15" | "16" | "23" | "24" | "35" => {
-                "desktop".into()
-            }
-            "11" => "handset".into(),
-            "30" => "tablet".into(),
-            "17" | "25" | "28" | "29" => "server".into(),
-            "31" | "32" => "convertible".into(),
-            _ => String::new(),
+        let chassis = self.0.value(MACHINE_INFO, "CHASSIS");
+        if chassis.is_empty() {
+            hostname::chassis_from_dmi(&self.dmi("chassis_type")).into()
+        } else {
+            chassis
         }
     }
+
     #[zbus(property)]
     fn deployment(&self) -> String {
-        self.info("DEPLOYMENT")
+        self.0.value(MACHINE_INFO, "DEPLOYMENT")
     }
+
     #[zbus(property)]
     fn location(&self) -> String {
-        self.info("LOCATION")
+        self.0.value(MACHINE_INFO, "LOCATION")
     }
+
     #[zbus(property)]
     fn kernel_name(&self) -> String {
-        self.uname(|u| &u.sysname)
+        kernel("ostype")
     }
+
     #[zbus(property)]
     fn kernel_release(&self) -> String {
-        self.uname(|u| &u.release)
+        kernel("osrelease")
     }
+
     #[zbus(property)]
     fn operating_system_pretty_name(&self) -> String {
         self.os_release("PRETTY_NAME")
     }
+
     #[zbus(property)]
     fn hardware_vendor(&self) -> String {
         self.dmi("sys_vendor")
     }
+
     #[zbus(property)]
     fn hardware_model(&self) -> String {
         self.dmi("product_name")
     }
+
     #[zbus(property)]
     fn home_url(&self) -> String {
         self.os_release("HOME_URL")
@@ -155,203 +113,152 @@ impl Hostname {
         &self,
         hostname: String,
         interactive: bool,
-        #[zbus(connection)] conn: &Connection,
-        #[zbus(header)] hdr: Header<'_>,
-        #[zbus(signal_emitter)] em: SignalEmitter<'_>,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> fdo::Result<()> {
-        check(
-            &self.0,
-            conn,
-            &hdr,
-            "org.freedesktop.hostname1.set-hostname",
-            interactive,
-        )
-        .await?;
-        if !hostname.is_empty() && !valid_hostname(&hostname) {
-            return Err(fdo::Error::InvalidArgs(format!(
-                "Invalid hostname '{hostname}'"
-            )));
-        }
-        if !self.0.test_mode {
+        auth::check(&self.0, connection, &header, SET_HOSTNAME, interactive).await?;
+        check_name(&hostname)?;
+        if self.0.is_live() {
             let name = if hostname.is_empty() {
                 self.static_name()
             } else {
                 hostname
             };
-            let rc = unsafe { libc::sethostname(name.as_ptr().cast(), name.len()) };
-            if rc != 0 {
-                return Err(io_err(std::io::Error::last_os_error()));
-            }
+            set_kernel_hostname(&name)?;
         }
-        self.hostname_changed(&em).await?;
-        Ok(())
+        Ok(self.hostname_changed(&emitter).await?)
     }
 
     async fn set_static_hostname(
         &self,
         hostname: String,
         interactive: bool,
-        #[zbus(connection)] conn: &Connection,
-        #[zbus(header)] hdr: Header<'_>,
-        #[zbus(signal_emitter)] em: SignalEmitter<'_>,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> fdo::Result<()> {
-        check(
+        auth::check(
             &self.0,
-            conn,
-            &hdr,
-            "org.freedesktop.hostname1.set-static-hostname",
+            connection,
+            &header,
+            SET_STATIC_HOSTNAME,
             interactive,
         )
         .await?;
-        if !hostname.is_empty() && !valid_hostname(&hostname) {
-            return Err(fdo::Error::InvalidArgs(format!(
-                "Invalid hostname '{hostname}'"
-            )));
-        }
-        let p = files::path(&self.0.root, "/etc/hostname");
+        check_name(&hostname)?;
+        let path = self.0.path(HOSTNAME);
         if hostname.is_empty() {
-            let _ = std::fs::remove_file(&p);
+            files::remove(&path)?;
         } else {
-            files::atomic_write(&p, &format!("{hostname}\n")).map_err(io_err)?;
+            files::write(&path, &format!("{hostname}\n"))?;
         }
-        self.static_hostname_changed(&em).await?;
-        Ok(())
+        Ok(self.static_hostname_changed(&emitter).await?)
     }
 
     async fn set_pretty_hostname(
         &self,
         hostname: String,
         interactive: bool,
-        #[zbus(connection)] conn: &Connection,
-        #[zbus(header)] hdr: Header<'_>,
-        #[zbus(signal_emitter)] em: SignalEmitter<'_>,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> fdo::Result<()> {
-        check(
-            &self.0,
-            conn,
-            &hdr,
-            "org.freedesktop.hostname1.set-machine-info",
-            interactive,
-        )
-        .await?;
-        self.set_info("PRETTY_HOSTNAME", &hostname)?;
-        self.pretty_hostname_changed(&em).await?;
-        Ok(())
+        auth::check(&self.0, connection, &header, SET_MACHINE_INFO, interactive).await?;
+        self.0.assign(MACHINE_INFO, "PRETTY_HOSTNAME", &hostname)?;
+        Ok(self.pretty_hostname_changed(&emitter).await?)
     }
 
     async fn set_icon_name(
         &self,
         icon: String,
         interactive: bool,
-        #[zbus(connection)] conn: &Connection,
-        #[zbus(header)] hdr: Header<'_>,
-        #[zbus(signal_emitter)] em: SignalEmitter<'_>,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> fdo::Result<()> {
-        check(
-            &self.0,
-            conn,
-            &hdr,
-            "org.freedesktop.hostname1.set-machine-info",
-            interactive,
-        )
-        .await?;
-        self.set_info("ICON_NAME", &icon)?;
-        self.icon_name_changed(&em).await?;
-        Ok(())
+        auth::check(&self.0, connection, &header, SET_MACHINE_INFO, interactive).await?;
+        self.0.assign(MACHINE_INFO, "ICON_NAME", &icon)?;
+        Ok(self.icon_name_changed(&emitter).await?)
     }
 
     async fn set_chassis(
         &self,
         chassis: String,
         interactive: bool,
-        #[zbus(connection)] conn: &Connection,
-        #[zbus(header)] hdr: Header<'_>,
-        #[zbus(signal_emitter)] em: SignalEmitter<'_>,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> fdo::Result<()> {
-        check(
-            &self.0,
-            conn,
-            &hdr,
-            "org.freedesktop.hostname1.set-machine-info",
-            interactive,
-        )
-        .await?;
-        const OK: &[&str] = &[
-            "",
-            "desktop",
-            "laptop",
-            "convertible",
-            "server",
-            "tablet",
-            "handset",
-            "watch",
-            "embedded",
-            "vm",
-            "container",
-        ];
-        if !OK.contains(&chassis.as_str()) {
-            return Err(fdo::Error::InvalidArgs(format!(
-                "Invalid chassis '{chassis}'"
-            )));
-        }
-        self.set_info("CHASSIS", &chassis)?;
-        self.chassis_changed(&em).await?;
-        Ok(())
+        auth::check(&self.0, connection, &header, SET_MACHINE_INFO, interactive).await?;
+        hostname::check_chassis(&chassis).map_err(Error::from)?;
+        self.0.assign(MACHINE_INFO, "CHASSIS", &chassis)?;
+        Ok(self.chassis_changed(&emitter).await?)
     }
 
     async fn set_deployment(
         &self,
         deployment: String,
         interactive: bool,
-        #[zbus(connection)] conn: &Connection,
-        #[zbus(header)] hdr: Header<'_>,
-        #[zbus(signal_emitter)] em: SignalEmitter<'_>,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> fdo::Result<()> {
-        check(
-            &self.0,
-            conn,
-            &hdr,
-            "org.freedesktop.hostname1.set-machine-info",
-            interactive,
-        )
-        .await?;
-        self.set_info("DEPLOYMENT", &deployment)?;
-        self.deployment_changed(&em).await?;
-        Ok(())
+        auth::check(&self.0, connection, &header, SET_MACHINE_INFO, interactive).await?;
+        self.0.assign(MACHINE_INFO, "DEPLOYMENT", &deployment)?;
+        Ok(self.deployment_changed(&emitter).await?)
     }
 
     async fn set_location(
         &self,
         location: String,
         interactive: bool,
-        #[zbus(connection)] conn: &Connection,
-        #[zbus(header)] hdr: Header<'_>,
-        #[zbus(signal_emitter)] em: SignalEmitter<'_>,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> fdo::Result<()> {
-        check(
-            &self.0,
-            conn,
-            &hdr,
-            "org.freedesktop.hostname1.set-machine-info",
-            interactive,
-        )
-        .await?;
-        self.set_info("LOCATION", &location)?;
-        self.location_changed(&em).await?;
-        Ok(())
+        auth::check(&self.0, connection, &header, SET_MACHINE_INFO, interactive).await?;
+        self.0.assign(MACHINE_INFO, "LOCATION", &location)?;
+        Ok(self.location_changed(&emitter).await?)
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn hostnames() {
-        assert!(valid_hostname("void"));
-        assert!(valid_hostname("a-b.c1"));
-        assert!(!valid_hostname(""));
-        assert!(!valid_hostname("-x"));
-        assert!(!valid_hostname("x y"));
-        assert!(!valid_hostname("a/b"));
+impl Hostname {
+    fn static_name(&self) -> String {
+        hostname::parse(&self.0.text(HOSTNAME)).to_string()
     }
+
+    fn dmi(&self, name: &str) -> String {
+        let text = self.0.text(&format!("/sys/class/dmi/id/{name}"));
+        text.trim().to_string()
+    }
+
+    fn os_release(&self, key: &str) -> String {
+        let local = "/etc/os-release";
+        if self.0.path(local).exists() {
+            self.0.value(local, key)
+        } else {
+            self.0.value("/usr/lib/os-release", key)
+        }
+    }
+}
+
+/// An empty name is valid here: it means "go back to the default".
+fn check_name(name: &str) -> Result<(), Error> {
+    if name.is_empty() {
+        Ok(())
+    } else {
+        Ok(hostname::check(name)?)
+    }
+}
+
+/// Always the running kernel's value, also with a test root.
+fn kernel(name: &str) -> String {
+    let text = context::read_or_report(&Path::new(KERNEL).join(name));
+    text.trim_end().to_string()
+}
+
+fn set_kernel_hostname(name: &str) -> Result<(), Error> {
+    let path = Path::new(KERNEL).join("hostname");
+    fs::write(&path, name).map_err(|source| Error::File { path, source })
 }

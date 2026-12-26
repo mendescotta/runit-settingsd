@@ -75,8 +75,10 @@ this is an independent Rust implementation for runit.
 
 ## Development
 
+`core/` holds the parsing and validation and needs no operating system; `src/`
+holds the D-Bus services and the client. To try a change on a scratch root:
+
 ```sh
-cargo test
 dbus-run-session -- target/debug/runit-settingsd --bus session --root DIR --no-auth --persist
 ```
 
