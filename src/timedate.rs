@@ -171,8 +171,9 @@ impl Timedate {
         if !self.0.path(&target).is_file() {
             return Err(settings_core::Error::Timezone(name.to_string()).into());
         }
-        files::write_link(&self.0.path(LOCALTIME), Path::new(&target))?;
+        // First, so that an unreadable file does not leave half a change.
         let rc_conf = files::read(&self.0.path(RC_CONF))?;
+        files::write_link(&self.0.path(LOCALTIME), Path::new(&target))?;
         if assignments::get(&rc_conf, "TIMEZONE").is_some() {
             self.0.assign(RC_CONF, "TIMEZONE", name)?;
         }

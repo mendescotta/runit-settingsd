@@ -8,18 +8,18 @@ systemd. One bus-activated daemon that exits after 60 s idle, plus
 
 ## Install
 
-From the voidlab binary repository (x86_64 glibc):
+There is no package yet; build it from source. On Void:
 
 ```sh
-printf 'repository=https://github.com/mendescotta/voidlab/releases/download/repo\nbestmatching=true\n' |
-    sudo tee /etc/xbps.d/20-voidlab.conf
-sudo xbps-install -S runit-settingsd    # accept the voidlab signing key
+sudo xbps-install -S git cargo gcc dbus polkit tzdata
+git clone https://github.com/mendescotta/runit-settingsd
+cd runit-settingsd
+cargo build --release --locked
 ```
 
-From source (needs `rust`, `cargo`; runtime `dbus`, `polkit`, `tzdata`):
+Then install it:
 
 ```sh
-cargo build --release
 sudo install -Dm755 target/release/runit-settingsd /usr/libexec/runit-settingsd
 sudo install -Dm755 target/release/runit-settingsctl /usr/bin/runit-settingsctl
 sudo install -Dm644 man/runit-settingsd.8 /usr/share/man/man8/runit-settingsd.8
